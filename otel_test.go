@@ -14,9 +14,11 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	otelmetric "go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
@@ -222,6 +224,21 @@ func TestInteractionSpans(t *testing.T) {
 			wantType: discord.InteractionTypeComponent,
 		},
 		{
+			name: "MenuActionItemComponent",
+			file: "menu_action_item_component.json",
+			path: "/foo",
+			register: func(r *handler.Mux) {
+				r.MenuActionItemComponent("/foo", func(data discord.MenuActionItemInteractionData, e *handler.ComponentEvent) error {
+					return nil
+				})
+			},
+			wantSpanName: "MenuActionItem: /foo",
+			wantStrings: map[string]string{
+				"interaction.component.customid": "/foo",
+			},
+			wantType: discord.InteractionTypeComponent,
+		},
+		{
 			name: "ModalSubmitRouteNormalization",
 			file: "modal_submit.json",
 			path: "/feedback/submit/ticket-888",
@@ -242,7 +259,7 @@ func TestInteractionSpans(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			exporter, tp := setupTestTracer(t)
 			r := handler.New()
-			r.Use(Middleware("test-bot", WithTracerProvider(tp)))
+			r.Use(Middleware(WithTracerProvider(tp)))
 			tc.register(r)
 
 			ie := loadInteractionEvent(t, tc.file)
@@ -264,6 +281,9 @@ func TestInteractionSpans(t *testing.T) {
 			}
 			if span.Status.Code != codes.Unset {
 				t.Errorf("expected status Unset, got %v", span.Status.Code)
+			}
+			if span.InstrumentationScope.Name != Module {
+				t.Errorf("InstrumentationScope.Name = %q, want %q", span.InstrumentationScope.Name, Module)
 			}
 
 			attrs := attrMap(span.Attributes)
@@ -293,7 +313,7 @@ func TestFilterSkipsSpanAndMetricsWhenFalse(t *testing.T) {
 	exporter, tp := setupTestTracer(t)
 	reader, mp := setupTestMeter(t)
 
-	mw := Middleware("test-bot",
+	mw := Middleware(
 		WithTracerProvider(tp),
 		WithMeterProvider(mp),
 		WithFilter(func(e *handler.InteractionEvent) bool {
@@ -330,7 +350,7 @@ func TestFilterSkipsSpanAndMetricsWhenFalse(t *testing.T) {
 func TestHandlerErrorRecordedOnSpan(t *testing.T) {
 	exporter, tp := setupTestTracer(t)
 
-	mw := Middleware("test-bot", WithTracerProvider(tp))
+	mw := Middleware(WithTracerProvider(tp))
 	expectedErr := errors.New("interaction failed: database timeout")
 
 	wrapped := mw(func(e *handler.InteractionEvent) error {
@@ -358,13 +378,17 @@ func TestHandlerErrorRecordedOnSpan(t *testing.T) {
 	if len(span.Events) != 1 || span.Events[0].Name != "exception" {
 		t.Fatalf("expected 1 exception event on span, got %+v", span.Events)
 	}
+	wantErrType := semconv.ErrorType(expectedErr).Value.AsString()
+	if got := attrMap(span.Attributes)[string(semconv.ErrorTypeKey)].AsString(); got != wantErrType {
+		t.Errorf("span %s = %q, want %q", semconv.ErrorTypeKey, got, wantErrType)
+	}
 }
 
 func TestWithSpanNameFormatter(t *testing.T) {
 	exporter, tp := setupTestTracer(t)
 
 	r := handler.New()
-	r.Use(Middleware("test-bot",
+	r.Use(Middleware(
 		WithTracerProvider(tp),
 		WithSpanNameFormatter(func(e *handler.InteractionEvent) string {
 			return "custom:" + e.Vars["choice"]
@@ -394,7 +418,7 @@ func TestMetricsRecordingAndCardinality(t *testing.T) {
 	reader, mp := setupTestMeter(t)
 
 	r := handler.New()
-	r.Use(Middleware("test-bot", WithTracerProvider(tp), WithMeterProvider(mp)))
+	r.Use(Middleware(WithTracerProvider(tp), WithMeterProvider(mp)))
 
 	var activeDuringHandler int64
 	r.ButtonComponent("/rps/play/{choice}/{game_id}", func(data discord.ButtonInteractionData, e *handler.ComponentEvent) error {
@@ -437,6 +461,9 @@ func TestMetricsRecordingAndCardinality(t *testing.T) {
 	if len(rm.ScopeMetrics) != 1 {
 		t.Fatalf("expected 1 ScopeMetrics, got %d", len(rm.ScopeMetrics))
 	}
+	if rm.ScopeMetrics[0].Scope.Name != Module {
+		t.Errorf("ScopeMetrics.Scope.Name = %q, want %q", rm.ScopeMetrics[0].Scope.Name, Module)
+	}
 
 	metricsByName := make(map[string]metricdata.Metrics)
 	for _, m := range rm.ScopeMetrics[0].Metrics {
@@ -450,6 +477,16 @@ func TestMetricsRecordingAndCardinality(t *testing.T) {
 	hist := durationMetric.Data.(metricdata.Histogram[float64])
 	if len(hist.DataPoints) != 2 {
 		t.Fatalf("expected 2 histogram data points, got %d", len(hist.DataPoints))
+	}
+	for _, dp := range hist.DataPoints {
+		attrs := attrMap(dp.Attributes.ToSlice())
+		if attrs["interaction.status"].AsString() == "error" {
+			if attrs[string(semconv.ErrorTypeKey)].AsString() == "" {
+				t.Errorf("expected non-empty %s on error histogram, got %v", semconv.ErrorTypeKey, attrs)
+			}
+		} else if _, ok := attrs[string(semconv.ErrorTypeKey)]; ok {
+			t.Errorf("did not expect %s on ok histogram, got %v", semconv.ErrorTypeKey, attrs)
+		}
 	}
 
 	countMetric, ok := metricsByName["discord.interaction.count"]
@@ -466,19 +503,25 @@ func TestMetricsRecordingAndCardinality(t *testing.T) {
 			t.Errorf("expected counter value 1, got %d", dp.Value)
 		}
 		attrs := attrMap(dp.Attributes.ToSlice())
-		if len(attrs) != 3 {
-			t.Errorf("expected exactly 3 bounded attributes on counter, got %v", attrs)
-		}
 		name := attrs["interaction.name"].AsString()
 		status := attrs["interaction.status"].AsString()
 		switch name {
 		case "Button: /rps/play/{choice}/{game_id}":
+			if len(attrs) != 3 {
+				t.Errorf("expected exactly 3 bounded attributes on ok counter, got %v", attrs)
+			}
 			if status != "ok" {
 				t.Errorf("expected status ok for button, got %q", status)
 			}
 		case "SlashCommand: /settings/notifications/enable":
+			if len(attrs) != 4 {
+				t.Errorf("expected 4 attributes (including error.type) on error counter, got %v", attrs)
+			}
 			if status != "error" {
 				t.Errorf("expected status error for slash command, got %q", status)
+			}
+			if attrs[string(semconv.ErrorTypeKey)].AsString() == "" {
+				t.Errorf("expected non-empty %s on error counter, got %v", semconv.ErrorTypeKey, attrs)
 			}
 		default:
 			t.Errorf("unexpected metric interaction.name: %q", name)
@@ -510,12 +553,13 @@ func TestConfigNilFallbackAndUnknownInteraction(t *testing.T) {
 		t.Fatalf("expected non-nil providers and formatter when nil passed to config options")
 	}
 
-	mw := Middleware("test-bot", WithTracerProvider(tp))
+	mw := Middleware(WithTracerProvider(tp))
 	wrapped := mw(func(e *handler.InteractionEvent) error {
 		return nil
 	})
 
 	pingEvent := loadInteractionEvent(t, "ping.json")
+	pingEvent.Ctx = nil
 	if err := wrapped(pingEvent); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -558,5 +602,149 @@ func TestNormalizePathEdgeCases(t *testing.T) {
 				t.Errorf("normalizePath(%q, %v) = %q, want %q", tc.path, tc.vars, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPanicTelemetry(t *testing.T) {
+	exporter, tp := setupTestTracer(t)
+	reader, mp := setupTestMeter(t)
+
+	r := handler.New()
+	r.Use(Middleware(WithTracerProvider(tp), WithMeterProvider(mp)))
+	r.SlashCommand("/settings/notifications/enable", func(data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
+		panic("boom")
+	})
+
+	event := loadInteractionEvent(t, "slash_command.json")
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		_ = r.Handle("/settings/notifications/enable", event)
+	}()
+
+	if recovered != "boom" {
+		t.Fatalf("expected re-panicked value %q, got %v", "boom", recovered)
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	if spans[0].Status.Code != codes.Error {
+		t.Errorf("expected span status Error, got %v", spans[0].Status.Code)
+	}
+	if got := attrMap(spans[0].Attributes)[string(semconv.ErrorTypeKey)].AsString(); got != "panic" {
+		t.Errorf("%s = %q, want %q", semconv.ErrorTypeKey, got, "panic")
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("failed to collect metrics: %v", err)
+	}
+	if len(rm.ScopeMetrics) != 1 {
+		t.Fatalf("expected 1 ScopeMetrics, got %d", len(rm.ScopeMetrics))
+	}
+	metricsByName := make(map[string]metricdata.Metrics)
+	for _, m := range rm.ScopeMetrics[0].Metrics {
+		metricsByName[m.Name] = m
+	}
+	countData := metricsByName["discord.interaction.count"].Data.(metricdata.Sum[int64])
+	if len(countData.DataPoints) != 1 {
+		t.Fatalf("expected 1 count data point, got %d", len(countData.DataPoints))
+	}
+	dpAttrs := attrMap(countData.DataPoints[0].Attributes.ToSlice())
+	if dpAttrs["interaction.status"].AsString() != "error" {
+		t.Errorf("expected interaction.status=error, got %q", dpAttrs["interaction.status"].AsString())
+	}
+	if dpAttrs[string(semconv.ErrorTypeKey)].AsString() != "panic" {
+		t.Errorf("%s = %q, want %q", semconv.ErrorTypeKey, dpAttrs[string(semconv.ErrorTypeKey)].AsString(), "panic")
+	}
+	activeData := metricsByName["discord.interaction.active"].Data.(metricdata.Sum[int64])
+	if len(activeData.DataPoints) != 1 || activeData.DataPoints[0].Value != 0 {
+		t.Errorf("expected active gauge to return to 0 after panic, got %+v", activeData.DataPoints)
+	}
+}
+
+func TestWithAttributesAndSpanStartOptions(t *testing.T) {
+	exporter, tp := setupTestTracer(t)
+
+	mw := Middleware(
+		WithTracerProvider(tp),
+		WithAttributes(attribute.String("bot.cluster", "alpha")),
+		WithSpanStartOptions(oteltrace.WithSpanKind(oteltrace.SpanKindInternal)),
+	)
+	wrapped := mw(func(e *handler.InteractionEvent) error {
+		return nil
+	})
+
+	event := loadInteractionEvent(t, "slash_command.json")
+	if err := wrapped(event); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	if spans[0].SpanKind != oteltrace.SpanKindInternal {
+		t.Errorf("SpanKind = %v, want %v", spans[0].SpanKind, oteltrace.SpanKindInternal)
+	}
+	if got := attrMap(spans[0].Attributes)["bot.cluster"].AsString(); got != "alpha" {
+		t.Errorf("bot.cluster = %q, want %q", got, "alpha")
+	}
+}
+
+func TestMetricExemplarPreservedOnMutatedCtx(t *testing.T) {
+	exporter, tp := setupTestTracer(t)
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(reader),
+		sdkmetric.WithExemplarFilter(exemplar.AlwaysOnFilter),
+	)
+	t.Cleanup(func() {
+		_ = mp.Shutdown(context.Background())
+	})
+
+	mw := Middleware(WithTracerProvider(tp), WithMeterProvider(mp))
+	wrapped := mw(func(e *handler.InteractionEvent) error {
+		e.Ctx = context.Background()
+		return nil
+	})
+
+	event := loadInteractionEvent(t, "slash_command.json")
+	if err := wrapped(event); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	wantTraceID := spans[0].SpanContext.TraceID()
+	wantSpanID := spans[0].SpanContext.SpanID()
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("failed to collect metrics: %v", err)
+	}
+	found := false
+	for _, m := range rm.ScopeMetrics[0].Metrics {
+		if m.Name != "discord.interaction.count" {
+			continue
+		}
+		found = true
+		dp := m.Data.(metricdata.Sum[int64]).DataPoints[0]
+		if len(dp.Exemplars) != 1 {
+			t.Fatalf("expected 1 exemplar on count metric, got %d", len(dp.Exemplars))
+		}
+		ex := dp.Exemplars[0]
+		if string(ex.TraceID) != string(wantTraceID[:]) || string(ex.SpanID) != string(wantSpanID[:]) {
+			t.Errorf("exemplar trace/span = %x/%x, want %s/%s", ex.TraceID, ex.SpanID, wantTraceID, wantSpanID)
+		}
+	}
+	if !found {
+		t.Fatalf("missing discord.interaction.count metric")
 	}
 }
