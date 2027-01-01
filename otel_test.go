@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
@@ -14,9 +15,11 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	otelmetric "go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
@@ -79,6 +82,7 @@ func TestInteractionSpans(t *testing.T) {
 		name         string
 		file         string
 		path         string
+		opts         []ConfigOpt
 		register     func(r *handler.Mux)
 		wantSpanName string
 		wantStrings  map[string]string
@@ -99,19 +103,19 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "SlashCommand: /settings/notifications/enable",
 			wantStrings: map[string]string{
-				"interaction.id":                      "100000000000000001",
-				"interaction.application.id":          "200000000000000002",
-				"interaction.user.id":                 "500000000000000005",
-				"interaction.channel.id":              "400000000000000004",
-				"interaction.guild.id":                "300000000000000003",
-				"interaction.command.id":              "600000000000000006",
-				"interaction.command.name":            "settings",
-				"interaction.command.guild.id":        "300000000000000003",
-				"interaction.command.subcommand":      "enable",
-				"interaction.command.subcommandgroup": "notifications",
-				"interaction.command.path":            "/settings/notifications/enable",
+				"discord.interaction.id":                       "100000000000000001",
+				"discord.interaction.application.id":           "200000000000000002",
+				"discord.interaction.channel.id":               "400000000000000004",
+				"discord.interaction.guild.id":                 "300000000000000003",
+				"discord.interaction.command.id":               "600000000000000006",
+				"discord.interaction.command.name":             "settings",
+				"discord.interaction.command.guild.id":         "300000000000000003",
+				"discord.interaction.command.subcommand":       "enable",
+				"discord.interaction.command.subcommand_group": "notifications",
+				"discord.interaction.command.path":             "/settings/notifications/enable",
 			},
-			wantType: discord.InteractionTypeApplicationCommand,
+			wantAbsent: []string{"discord.interaction.user.id"},
+			wantType:   discord.InteractionTypeApplicationCommand,
 		},
 		{
 			name: "UserCommand",
@@ -123,10 +127,8 @@ func TestInteractionSpans(t *testing.T) {
 				})
 			},
 			wantSpanName: "UserCommand: /User Info",
-			wantStrings: map[string]string{
-				"interaction.command.user.id": "700000000000000007",
-			},
-			wantType: discord.InteractionTypeApplicationCommand,
+			wantAbsent:   []string{"discord.interaction.user.id", "discord.interaction.command.user.id"},
+			wantType:     discord.InteractionTypeApplicationCommand,
 		},
 		{
 			name: "MessageCommand",
@@ -139,7 +141,7 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "MessageCommand: /Bookmark",
 			wantStrings: map[string]string{
-				"interaction.command.message.id": "800000000000000008",
+				"discord.interaction.command.message.id": "800000000000000008",
 			},
 			wantType: discord.InteractionTypeApplicationCommand,
 		},
@@ -154,9 +156,9 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "EntryPointCommand: /launch",
 			wantStrings: map[string]string{
-				"interaction.command.name": "launch",
+				"discord.interaction.command.name": "launch",
 			},
-			wantAbsent: []string{"interaction.channel.id", "interaction.guild.id"},
+			wantAbsent: []string{"discord.interaction.channel.id", "discord.interaction.guild.id"},
 			wantType:   discord.InteractionTypeApplicationCommand,
 		},
 		{
@@ -170,9 +172,9 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "Autocomplete: /search/catalog/items",
 			wantStrings: map[string]string{
-				"interaction.command.path":            "/search/catalog/items",
-				"interaction.command.subcommand":      "items",
-				"interaction.command.subcommandgroup": "catalog",
+				"discord.interaction.command.path":             "/search/catalog/items",
+				"discord.interaction.command.subcommand":       "items",
+				"discord.interaction.command.subcommand_group": "catalog",
 			},
 			wantType: discord.InteractionTypeAutocomplete,
 		},
@@ -187,7 +189,8 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "Button: /rps/play/{choice}/{game_id}",
 			wantStrings: map[string]string{
-				"interaction.component.customid": "/rps/play/rock/rps-747403406154399765-1729771800000",
+				"discord.interaction.component.type":      "button",
+				"discord.interaction.component.custom_id": "/rps/play/rock/rps-747403406154399765-1729771800000",
 			},
 			wantType: discord.InteractionTypeComponent,
 		},
@@ -202,7 +205,8 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "Button: /game/{mode}/{id}",
 			wantStrings: map[string]string{
-				"interaction.component.customid": "/game/game/999",
+				"discord.interaction.component.type":      "button",
+				"discord.interaction.component.custom_id": "/game/game/999",
 			},
 			wantType: discord.InteractionTypeComponent,
 		},
@@ -217,7 +221,24 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "SelectMenu: /poll/vote/{poll_id}",
 			wantStrings: map[string]string{
-				"interaction.component.customid": "/poll/vote/poll-42",
+				"discord.interaction.component.type":      "string_select_menu",
+				"discord.interaction.component.custom_id": "/poll/vote/poll-42",
+			},
+			wantType: discord.InteractionTypeComponent,
+		},
+		{
+			name: "MenuActionItemComponent",
+			file: "menu_action_item_component.json",
+			path: "/foo",
+			register: func(r *handler.Mux) {
+				r.MenuActionItemComponent("/foo", func(data discord.MenuActionItemInteractionData, e *handler.ComponentEvent) error {
+					return nil
+				})
+			},
+			wantSpanName: "MenuActionItem: /foo",
+			wantStrings: map[string]string{
+				"discord.interaction.component.type":      "menu_action_item",
+				"discord.interaction.component.custom_id": "/foo",
 			},
 			wantType: discord.InteractionTypeComponent,
 		},
@@ -232,9 +253,36 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "ModalSubmit: /feedback/submit/{ticket_id}",
 			wantStrings: map[string]string{
-				"interaction.modal.customid": "/feedback/submit/ticket-888",
+				"discord.interaction.modal.custom_id": "/feedback/submit/ticket-888",
 			},
 			wantType: discord.InteractionTypeModalSubmit,
+		},
+		{
+			name: "UserCommandWithUserIDs",
+			file: "user_command.json",
+			path: "/User Info",
+			opts: []ConfigOpt{WithUserIDs(true)},
+			register: func(r *handler.Mux) {
+				r.UserCommand("/User Info", func(data discord.UserCommandInteractionData, e *handler.CommandEvent) error {
+					return nil
+				})
+			},
+			wantSpanName: "UserCommand: /User Info",
+			wantStrings: map[string]string{
+				"discord.interaction.user.id":         "500000000000000005",
+				"discord.interaction.command.user.id": "700000000000000007",
+			},
+			wantType: discord.InteractionTypeApplicationCommand,
+		},
+		{
+			name:         "PingWithUserIDsOmitsZeroUserID",
+			file:         "ping.json",
+			path:         "",
+			opts:         []ConfigOpt{WithUserIDs(true)},
+			register:     func(r *handler.Mux) {},
+			wantSpanName: "Unknown",
+			wantAbsent:   []string{"discord.interaction.user.id"},
+			wantType:     discord.InteractionTypePing,
 		},
 	}
 
@@ -242,7 +290,8 @@ func TestInteractionSpans(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			exporter, tp := setupTestTracer(t)
 			r := handler.New()
-			r.Use(Middleware("test-bot", WithTracerProvider(tp)))
+			mwOpts := append([]ConfigOpt{WithTracerProvider(tp)}, tc.opts...)
+			r.Use(Middleware(mwOpts...))
 			tc.register(r)
 
 			ie := loadInteractionEvent(t, tc.file)
@@ -265,6 +314,9 @@ func TestInteractionSpans(t *testing.T) {
 			if span.Status.Code != codes.Unset {
 				t.Errorf("expected status Unset, got %v", span.Status.Code)
 			}
+			if span.InstrumentationScope.Name != Module {
+				t.Errorf("InstrumentationScope.Name = %q, want %q", span.InstrumentationScope.Name, Module)
+			}
 
 			attrs := attrMap(span.Attributes)
 			for k, want := range tc.wantStrings {
@@ -282,8 +334,13 @@ func TestInteractionSpans(t *testing.T) {
 					t.Errorf("did not expect attribute %q", k)
 				}
 			}
-			if got := attrs["interaction.type"].AsInt64(); got != int64(tc.wantType) {
-				t.Errorf("interaction.type = %d, want %d", got, tc.wantType)
+			wantTypeStr := interactionTypeAttr(tc.wantType).Value.AsString()
+			if got := attrs[string(DiscordInteractionTypeKey)].AsString(); got != wantTypeStr {
+				t.Errorf("%s = %q, want %q", DiscordInteractionTypeKey, got, wantTypeStr)
+			}
+			wantCreatedAt := ie.CreatedAt().UTC().Format(time.RFC3339Nano)
+			if got := attrs[string(DiscordInteractionCreatedAtKey)].AsString(); got != wantCreatedAt {
+				t.Errorf("%s = %q, want %q", DiscordInteractionCreatedAtKey, got, wantCreatedAt)
 			}
 		})
 	}
@@ -293,7 +350,7 @@ func TestFilterSkipsSpanAndMetricsWhenFalse(t *testing.T) {
 	exporter, tp := setupTestTracer(t)
 	reader, mp := setupTestMeter(t)
 
-	mw := Middleware("test-bot",
+	mw := Middleware(
 		WithTracerProvider(tp),
 		WithMeterProvider(mp),
 		WithFilter(func(e *handler.InteractionEvent) bool {
@@ -330,7 +387,7 @@ func TestFilterSkipsSpanAndMetricsWhenFalse(t *testing.T) {
 func TestHandlerErrorRecordedOnSpan(t *testing.T) {
 	exporter, tp := setupTestTracer(t)
 
-	mw := Middleware("test-bot", WithTracerProvider(tp))
+	mw := Middleware(WithTracerProvider(tp))
 	expectedErr := errors.New("interaction failed: database timeout")
 
 	wrapped := mw(func(e *handler.InteractionEvent) error {
@@ -358,13 +415,17 @@ func TestHandlerErrorRecordedOnSpan(t *testing.T) {
 	if len(span.Events) != 1 || span.Events[0].Name != "exception" {
 		t.Fatalf("expected 1 exception event on span, got %+v", span.Events)
 	}
+	wantErrType := semconv.ErrorType(expectedErr).Value.AsString()
+	if got := attrMap(span.Attributes)[string(semconv.ErrorTypeKey)].AsString(); got != wantErrType {
+		t.Errorf("span %s = %q, want %q", semconv.ErrorTypeKey, got, wantErrType)
+	}
 }
 
 func TestWithSpanNameFormatter(t *testing.T) {
 	exporter, tp := setupTestTracer(t)
 
 	r := handler.New()
-	r.Use(Middleware("test-bot",
+	r.Use(Middleware(
 		WithTracerProvider(tp),
 		WithSpanNameFormatter(func(e *handler.InteractionEvent) string {
 			return "custom:" + e.Vars["choice"]
@@ -394,7 +455,7 @@ func TestMetricsRecordingAndCardinality(t *testing.T) {
 	reader, mp := setupTestMeter(t)
 
 	r := handler.New()
-	r.Use(Middleware("test-bot", WithTracerProvider(tp), WithMeterProvider(mp)))
+	r.Use(Middleware(WithTracerProvider(tp), WithMeterProvider(mp)))
 
 	var activeDuringHandler int64
 	r.ButtonComponent("/rps/play/{choice}/{game_id}", func(data discord.ButtonInteractionData, e *handler.ComponentEvent) error {
@@ -437,66 +498,86 @@ func TestMetricsRecordingAndCardinality(t *testing.T) {
 	if len(rm.ScopeMetrics) != 1 {
 		t.Fatalf("expected 1 ScopeMetrics, got %d", len(rm.ScopeMetrics))
 	}
+	if rm.ScopeMetrics[0].Scope.Name != Module {
+		t.Errorf("ScopeMetrics.Scope.Name = %q, want %q", rm.ScopeMetrics[0].Scope.Name, Module)
+	}
 
 	metricsByName := make(map[string]metricdata.Metrics)
 	for _, m := range rm.ScopeMetrics[0].Metrics {
 		metricsByName[m.Name] = m
 	}
 
-	durationMetric, ok := metricsByName["discord.interaction.duration"]
+	durationMetric, ok := metricsByName[MetricDiscordInteractionDuration]
 	if !ok {
-		t.Fatalf("missing discord.interaction.duration metric")
+		t.Fatalf("missing %s metric", MetricDiscordInteractionDuration)
+	}
+	if _, exists := metricsByName["discord.interaction.count"]; exists {
+		t.Fatalf("did not expect redundant discord.interaction.count metric")
 	}
 	hist := durationMetric.Data.(metricdata.Histogram[float64])
 	if len(hist.DataPoints) != 2 {
 		t.Fatalf("expected 2 histogram data points, got %d", len(hist.DataPoints))
 	}
-
-	countMetric, ok := metricsByName["discord.interaction.count"]
-	if !ok {
-		t.Fatalf("missing discord.interaction.count metric")
-	}
-	countSum := countMetric.Data.(metricdata.Sum[int64])
-	if len(countSum.DataPoints) != 2 {
-		t.Fatalf("expected 2 counter data points, got %d", len(countSum.DataPoints))
-	}
-
-	for _, dp := range countSum.DataPoints {
-		if dp.Value != 1 {
-			t.Errorf("expected counter value 1, got %d", dp.Value)
+	for _, dp := range hist.DataPoints {
+		if dp.Count != 1 {
+			t.Errorf("expected histogram count 1, got %d", dp.Count)
 		}
 		attrs := attrMap(dp.Attributes.ToSlice())
-		if len(attrs) != 3 {
-			t.Errorf("expected exactly 3 bounded attributes on counter, got %v", attrs)
-		}
-		name := attrs["interaction.name"].AsString()
-		status := attrs["interaction.status"].AsString()
+		name := attrs[string(DiscordInteractionNameKey)].AsString()
+		gotType := attrs[string(DiscordInteractionTypeKey)].AsString()
 		switch name {
 		case "Button: /rps/play/{choice}/{game_id}":
-			if status != "ok" {
-				t.Errorf("expected status ok for button, got %q", status)
+			if len(attrs) != 2 {
+				t.Errorf("expected exactly 2 bounded attributes on ok histogram, got %v", attrs)
+			}
+			if gotType != "component" {
+				t.Errorf("%s = %q, want %q", DiscordInteractionTypeKey, gotType, "component")
+			}
+			if _, ok := attrs[string(semconv.ErrorTypeKey)]; ok {
+				t.Errorf("did not expect %s on ok histogram, got %v", semconv.ErrorTypeKey, attrs)
 			}
 		case "SlashCommand: /settings/notifications/enable":
-			if status != "error" {
-				t.Errorf("expected status error for slash command, got %q", status)
+			if len(attrs) != 3 {
+				t.Errorf("expected 3 attributes (including error.type) on error histogram, got %v", attrs)
+			}
+			if gotType != "application_command" {
+				t.Errorf("%s = %q, want %q", DiscordInteractionTypeKey, gotType, "application_command")
+			}
+			if attrs[string(semconv.ErrorTypeKey)].AsString() == "" {
+				t.Errorf("expected non-empty %s on error histogram, got %v", semconv.ErrorTypeKey, attrs)
 			}
 		default:
-			t.Errorf("unexpected metric interaction.name: %q", name)
+			t.Errorf("unexpected metric %s: %q", DiscordInteractionNameKey, name)
 		}
 	}
 
-	activeMetric, ok := metricsByName["discord.interaction.active"]
+	activeMetric, ok := metricsByName[MetricDiscordInteractionActive]
 	if !ok {
-		t.Fatalf("missing discord.interaction.active metric")
+		t.Fatalf("missing %s metric", MetricDiscordInteractionActive)
 	}
 	activeSum := activeMetric.Data.(metricdata.Sum[int64])
+	if len(activeSum.DataPoints) != 2 {
+		t.Fatalf("expected 2 active data points, got %d", len(activeSum.DataPoints))
+	}
+	seenActiveTypes := make(map[string]bool, 2)
 	for _, dp := range activeSum.DataPoints {
 		if dp.Value != 0 {
 			t.Errorf("expected active interactions to return to 0 after completion, got %d", dp.Value)
 		}
 		attrs := attrMap(dp.Attributes.ToSlice())
 		if len(attrs) != 1 {
-			t.Errorf("expected only interaction.type attribute on active gauge, got %v", attrs)
+			t.Errorf("expected only %s attribute on active gauge, got %v", DiscordInteractionTypeKey, attrs)
+		}
+		tVal, ok := attrs[string(DiscordInteractionTypeKey)]
+		if !ok {
+			t.Errorf("missing %s attribute on active gauge, got %v", DiscordInteractionTypeKey, attrs)
+			continue
+		}
+		seenActiveTypes[tVal.AsString()] = true
+	}
+	for _, want := range []string{"component", "application_command"} {
+		if !seenActiveTypes[want] {
+			t.Errorf("missing active gauge data point for %s=%q, got %v", DiscordInteractionTypeKey, want, seenActiveTypes)
 		}
 	}
 }
@@ -510,18 +591,25 @@ func TestConfigNilFallbackAndUnknownInteraction(t *testing.T) {
 		t.Fatalf("expected non-nil providers and formatter when nil passed to config options")
 	}
 
-	mw := Middleware("test-bot", WithTracerProvider(tp))
+	mw := Middleware(WithTracerProvider(tp))
 	wrapped := mw(func(e *handler.InteractionEvent) error {
 		return nil
 	})
 
 	pingEvent := loadInteractionEvent(t, "ping.json")
+	pingEvent.Ctx = nil
 	if err := wrapped(pingEvent); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	spans := exporter.GetSpans()
 	if len(spans) != 1 || spans[0].Name != "Unknown" {
 		t.Errorf("expected span name %q, got %+v", "Unknown", spans)
+	}
+	if got := interactionTypeAttr(discord.InteractionType(999)).Value.AsString(); got != "unknown" {
+		t.Errorf("interactionTypeAttr(999) = %q, want %q", got, "unknown")
+	}
+	if got := componentTypeAttr(discord.ComponentType(999)).Value.AsString(); got != "unknown" {
+		t.Errorf("componentTypeAttr(999) = %q, want %q", got, "unknown")
 	}
 }
 
@@ -558,5 +646,146 @@ func TestNormalizePathEdgeCases(t *testing.T) {
 				t.Errorf("normalizePath(%q, %v) = %q, want %q", tc.path, tc.vars, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPanicTelemetry(t *testing.T) {
+	exporter, tp := setupTestTracer(t)
+	reader, mp := setupTestMeter(t)
+
+	r := handler.New()
+	r.Use(Middleware(WithTracerProvider(tp), WithMeterProvider(mp)))
+	r.SlashCommand("/settings/notifications/enable", func(data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
+		panic("boom")
+	})
+
+	event := loadInteractionEvent(t, "slash_command.json")
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		_ = r.Handle("/settings/notifications/enable", event)
+	}()
+
+	if recovered != "boom" {
+		t.Fatalf("expected re-panicked value %q, got %v", "boom", recovered)
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	if spans[0].Status.Code != codes.Error {
+		t.Errorf("expected span status Error, got %v", spans[0].Status.Code)
+	}
+	if got := attrMap(spans[0].Attributes)[string(semconv.ErrorTypeKey)].AsString(); got != "panic" {
+		t.Errorf("%s = %q, want %q", semconv.ErrorTypeKey, got, "panic")
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("failed to collect metrics: %v", err)
+	}
+	if len(rm.ScopeMetrics) != 1 {
+		t.Fatalf("expected 1 ScopeMetrics, got %d", len(rm.ScopeMetrics))
+	}
+	metricsByName := make(map[string]metricdata.Metrics)
+	for _, m := range rm.ScopeMetrics[0].Metrics {
+		metricsByName[m.Name] = m
+	}
+	durData := metricsByName[MetricDiscordInteractionDuration].Data.(metricdata.Histogram[float64])
+	if len(durData.DataPoints) != 1 {
+		t.Fatalf("expected 1 duration data point, got %d", len(durData.DataPoints))
+	}
+	dpAttrs := attrMap(durData.DataPoints[0].Attributes.ToSlice())
+	if dpAttrs[string(semconv.ErrorTypeKey)].AsString() != "panic" {
+		t.Errorf("%s = %q, want %q", semconv.ErrorTypeKey, dpAttrs[string(semconv.ErrorTypeKey)].AsString(), "panic")
+	}
+	activeData := metricsByName[MetricDiscordInteractionActive].Data.(metricdata.Sum[int64])
+	if len(activeData.DataPoints) != 1 || activeData.DataPoints[0].Value != 0 {
+		t.Errorf("expected active gauge to return to 0 after panic, got %+v", activeData.DataPoints)
+	}
+}
+
+func TestWithAttributesAndSpanStartOptions(t *testing.T) {
+	exporter, tp := setupTestTracer(t)
+
+	mw := Middleware(
+		WithTracerProvider(tp),
+		WithAttributes(attribute.String("bot.cluster", "alpha")),
+		WithSpanStartOptions(oteltrace.WithSpanKind(oteltrace.SpanKindInternal)),
+	)
+	wrapped := mw(func(e *handler.InteractionEvent) error {
+		return nil
+	})
+
+	event := loadInteractionEvent(t, "slash_command.json")
+	if err := wrapped(event); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	if spans[0].SpanKind != oteltrace.SpanKindInternal {
+		t.Errorf("SpanKind = %v, want %v", spans[0].SpanKind, oteltrace.SpanKindInternal)
+	}
+	if got := attrMap(spans[0].Attributes)["bot.cluster"].AsString(); got != "alpha" {
+		t.Errorf("bot.cluster = %q, want %q", got, "alpha")
+	}
+}
+
+func TestMetricExemplarPreservedOnMutatedCtx(t *testing.T) {
+	exporter, tp := setupTestTracer(t)
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(reader),
+		sdkmetric.WithExemplarFilter(exemplar.AlwaysOnFilter),
+	)
+	t.Cleanup(func() {
+		_ = mp.Shutdown(context.Background())
+	})
+
+	mw := Middleware(WithTracerProvider(tp), WithMeterProvider(mp))
+	wrapped := mw(func(e *handler.InteractionEvent) error {
+		e.Ctx = context.Background()
+		return nil
+	})
+
+	event := loadInteractionEvent(t, "slash_command.json")
+	if err := wrapped(event); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	wantTraceID := spans[0].SpanContext.TraceID()
+	wantSpanID := spans[0].SpanContext.SpanID()
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("failed to collect metrics: %v", err)
+	}
+	found := false
+	for _, m := range rm.ScopeMetrics[0].Metrics {
+		if m.Name != MetricDiscordInteractionDuration {
+			continue
+		}
+		found = true
+		dp := m.Data.(metricdata.Histogram[float64]).DataPoints[0]
+		if len(dp.Exemplars) != 1 {
+			t.Fatalf("expected 1 exemplar on duration metric, got %d", len(dp.Exemplars))
+		}
+		ex := dp.Exemplars[0]
+		if string(ex.TraceID) != string(wantTraceID[:]) || string(ex.SpanID) != string(wantSpanID[:]) {
+			t.Errorf("exemplar trace/span = %x/%x, want %s/%s", ex.TraceID, ex.SpanID, wantTraceID, wantSpanID)
+		}
+	}
+	if !found {
+		t.Fatalf("missing %s metric", MetricDiscordInteractionDuration)
 	}
 }
