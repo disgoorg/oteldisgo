@@ -39,10 +39,9 @@ import (
 
 func main() {
 	r := handler.New()
-	r.Use(oteldisgo.Middleware("example"))
+	r.Use(oteldisgo.Middleware())
 	// handle commands as usual here
 }
-
 ```
 
 ### OTEL Tracing
@@ -94,6 +93,9 @@ OtelDisGo records the following metrics:
    - `interaction.type` - The type of the interaction (on all metrics)
    - `interaction.name` - The formatted span name, using `WithSpanNameFormatter` if configured (on `duration` and `count`)
    - `interaction.status` - `"ok"` or `"error"` (on `duration` and `count`)
+   - `error.type` - The error type name when an error or panic occurs (on `duration` and `count`)
+
+> **Cardinality:** OpenTelemetry Go `sdk/metric` v1.44.0+ enforces a default limit of 2000 unique series per instrument and aggregates extra series under `otel.metric.overflow=true`. Keep custom `WithSpanNameFormatter` output low cardinality, or tune the limit with `sdkmetric.WithCardinalityLimit` / `View`s if needed.
 
 ## Documentation
 
