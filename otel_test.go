@@ -85,6 +85,7 @@ func TestInteractionSpans(t *testing.T) {
 		wantSpanName string
 		wantStrings  map[string]string
 		wantAbsent   []string
+		wantErr      bool
 		wantType     discord.InteractionType
 	}{
 		{
@@ -209,6 +210,18 @@ func TestInteractionSpans(t *testing.T) {
 			wantType: discord.InteractionTypeComponent,
 		},
 		{
+			name: "ButtonComponentTrailingRepeatCollision",
+			file: "button_component.json",
+			path: "/rps/confirm/confirm",
+			register: func(r *handler.Mux) {
+				r.ButtonComponent("/rps/{choice}/confirm", func(data discord.ButtonInteractionData, e *handler.ComponentEvent) error {
+					return nil
+				})
+			},
+			wantSpanName: "Button: /rps/{choice}/confirm",
+			wantType:     discord.InteractionTypeComponent,
+		},
+		{
 			name: "SelectMenuComponentRouteNormalization",
 			file: "select_menu_component.json",
 			path: "/poll/vote/poll-42",
@@ -253,17 +266,108 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantType: discord.InteractionTypeModalSubmit,
 		},
+		{
+			name:         "UnmatchedButtonComponent",
+			file:         "button_component.json",
+			path:         "/rps/play/rock/rps-747403406154399765-1729771800000",
+			register:     func(r *handler.Mux) {},
+			wantSpanName: "Button: unmatched",
+			wantType:     discord.InteractionTypeComponent,
+		},
+		{
+			name:         "UnmatchedSelectMenuComponent",
+			file:         "select_menu_component.json",
+			path:         "/poll/vote/poll-42",
+			register:     func(r *handler.Mux) {},
+			wantSpanName: "SelectMenu: unmatched",
+			wantType:     discord.InteractionTypeComponent,
+		},
+		{
+			name:         "UnmatchedMenuActionItemComponent",
+			file:         "menu_action_item_component.json",
+			path:         "/foo",
+			register:     func(r *handler.Mux) {},
+			wantSpanName: "MenuActionItem: unmatched",
+			wantType:     discord.InteractionTypeComponent,
+		},
+		{
+			name: "StaticModalSubmit",
+			file: "modal_submit.json",
+			path: "/feedback/submit",
+			register: func(r *handler.Mux) {
+				r.Modal("/feedback/submit", func(e *handler.ModalEvent) error {
+					return nil
+				})
+			},
+			wantSpanName: "ModalSubmit: /feedback/submit",
+			wantType:     discord.InteractionTypeModalSubmit,
+		},
+		{
+			name:         "UnmatchedModalSubmit",
+			file:         "modal_submit.json",
+			path:         "/feedback/submit/ticket-888",
+			register:     func(r *handler.Mux) {},
+			wantSpanName: "ModalSubmit: unmatched",
+			wantType:     discord.InteractionTypeModalSubmit,
+		},
+		{
+			name: "NestedRouteButtonComponent",
+			file: "button_component.json",
+			path: "/rps/play/rock/rps-747403406154399765-1729771800000",
+			register: func(r *handler.Mux) {
+				r.Route("/rps", func(sub handler.Router) {
+					sub.ButtonComponent("/play/{choice}/{game_id}", func(data discord.ButtonInteractionData, e *handler.ComponentEvent) error {
+						return nil
+					})
+				})
+			},
+			wantSpanName: "Button: /rps/play/{choice}/{game_id}",
+			wantType:     discord.InteractionTypeComponent,
+		},
+		{
+			name: "MountedRouterButtonComponent",
+			file: "button_component.json",
+			path: "/rps/play/rock/rps-747403406154399765-1729771800000",
+			register: func(r *handler.Mux) {
+				sub := handler.New()
+				sub.ButtonComponent("/play/{choice}/{game_id}", func(data discord.ButtonInteractionData, e *handler.ComponentEvent) error {
+					return nil
+				})
+				r.Mount("/rps", sub)
+			},
+			wantSpanName: "Button: /rps/play/{choice}/{game_id}",
+			wantType:     discord.InteractionTypeComponent,
+		},
+		{
+			name: "MatchedButtonErrorUsesPattern",
+			file: "button_component.json",
+			path: "/rps/play/rock/rps-747403406154399765-1729771800000",
+			register: func(r *handler.Mux) {
+				r.ButtonComponent("/rps/play/{choice}/{game_id}", func(data discord.ButtonInteractionData, e *handler.ComponentEvent) error {
+					return errors.New("boom")
+				})
+			},
+			wantSpanName: "Button: /rps/play/{choice}/{game_id}",
+			wantErr:      true,
+			wantType:     discord.InteractionTypeComponent,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			exporter, tp := setupTestTracer(t)
+			reader, mp := setupTestMeter(t)
 			r := handler.New()
-			r.Use(Middleware(WithTracerProvider(tp)))
+			r.Use(Middleware(WithTracerProvider(tp), WithMeterProvider(mp)))
 			tc.register(r)
 
 			ie := loadInteractionEvent(t, tc.file)
-			if err := r.Handle(tc.path, ie); err != nil {
+			err := r.Handle(tc.path, ie)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+			} else if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
@@ -279,8 +383,46 @@ func TestInteractionSpans(t *testing.T) {
 			if span.SpanKind != oteltrace.SpanKindServer {
 				t.Errorf("expected SpanKindServer, got %v", span.SpanKind)
 			}
-			if span.Status.Code != codes.Unset {
-				t.Errorf("expected status Unset, got %v", span.Status.Code)
+			wantStatus := codes.Unset
+			if tc.wantErr {
+				wantStatus = codes.Error
+			}
+			if span.Status.Code != wantStatus {
+				t.Errorf("span status = %v, want %v", span.Status.Code, wantStatus)
+			}
+
+			var rm metricdata.ResourceMetrics
+			if err := reader.Collect(context.Background(), &rm); err != nil {
+				t.Fatalf("failed to collect metrics: %v", err)
+			}
+			if len(rm.ScopeMetrics) != 1 {
+				t.Fatalf("expected 1 ScopeMetrics, got %d", len(rm.ScopeMetrics))
+			}
+			checkedCount, checkedDuration := false, false
+			for _, m := range rm.ScopeMetrics[0].Metrics {
+				switch m.Name {
+				case "discord.interaction.count":
+					checkedCount = true
+					dps := m.Data.(metricdata.Sum[int64]).DataPoints
+					if len(dps) != 1 {
+						t.Fatalf("expected 1 count data point, got %d", len(dps))
+					}
+					if got := attrMap(dps[0].Attributes.ToSlice())["interaction.name"].AsString(); got != tc.wantSpanName {
+						t.Errorf("count interaction.name = %q, want %q", got, tc.wantSpanName)
+					}
+				case "discord.interaction.duration":
+					checkedDuration = true
+					dps := m.Data.(metricdata.Histogram[float64]).DataPoints
+					if len(dps) != 1 {
+						t.Fatalf("expected 1 duration data point, got %d", len(dps))
+					}
+					if got := attrMap(dps[0].Attributes.ToSlice())["interaction.name"].AsString(); got != tc.wantSpanName {
+						t.Errorf("duration interaction.name = %q, want %q", got, tc.wantSpanName)
+					}
+				}
+			}
+			if !checkedCount || !checkedDuration {
+				t.Fatalf("expected both count (%v) and duration (%v) metrics", checkedCount, checkedDuration)
 			}
 			if span.InstrumentationScope.Name != Module {
 				t.Errorf("InstrumentationScope.Name = %q, want %q", span.InstrumentationScope.Name, Module)
@@ -566,42 +708,6 @@ func TestConfigNilFallbackAndUnknownInteraction(t *testing.T) {
 	spans := exporter.GetSpans()
 	if len(spans) != 1 || spans[0].Name != "Unknown" {
 		t.Errorf("expected span name %q, got %+v", "Unknown", spans)
-	}
-}
-
-func TestNormalizePathEdgeCases(t *testing.T) {
-	tests := []struct {
-		name string
-		path string
-		vars map[string]string
-		want string
-	}{
-		{
-			name: "empty path",
-			path: "",
-			vars: map[string]string{"id": "1"},
-			want: "",
-		},
-		{
-			name: "root slash only",
-			path: "/",
-			vars: map[string]string{"id": "1"},
-			want: "/",
-		},
-		{
-			name: "relative path without leading slash",
-			path: "item/42",
-			vars: map[string]string{"id": "42"},
-			want: "item/{id}",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := normalizePath(tc.path, tc.vars); got != tc.want {
-				t.Errorf("normalizePath(%q, %v) = %q, want %q", tc.path, tc.vars, got, tc.want)
-			}
-		})
 	}
 }
 

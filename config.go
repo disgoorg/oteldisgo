@@ -64,8 +64,10 @@ func WithFilter(filter FilterFunc) ConfigOpt {
 }
 
 // WithSpanNameFormatter overrides the default span name formatter.
-// The result is also used for the interaction.name metric attribute, so avoid
-// dynamic values like user or custom IDs to keep span and metric cardinality low.
+// It is called before routing (when e.Pattern is empty) and again after routing
+// if e.Pattern is set. The result is also used for the interaction.name metric
+// attribute, so avoid dynamic values like user or custom IDs to keep span and
+// metric cardinality low.
 func WithSpanNameFormatter(formatter SpanNameFormatter) ConfigOpt {
 	return func(cfg *config) {
 		if formatter == nil {

@@ -3,8 +3,6 @@ package oteldisgo
 import (
 	"fmt"
 	"runtime/debug"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
@@ -168,11 +166,13 @@ func (h *otelHandler) Handle(e *handler.InteractionEvent) (err error) {
 		panicked := recover()
 		didPanic := panicked != nil
 
-		// Route variables (e.Vars) are populated by disgo's router during h.handler(e),
-		// so update the span name afterwards to replace dynamic segments with {var} placeholders.
-		if len(e.Vars) > 0 {
-			spanName = h.spanNameFormatter(e)
-			span.SetName(spanName)
+		// Route pattern (e.Pattern) is populated by disgo's router during h.handler(e),
+		// so refresh the span name afterwards when it changes.
+		if e.Pattern != "" {
+			if updated := h.spanNameFormatter(e); updated != spanName {
+				spanName = updated
+				span.SetName(spanName)
+			}
 		}
 
 		var recordedErr error
@@ -289,83 +289,62 @@ func interactionAttributes(e *handler.InteractionEvent) []attribute.KeyValue {
 }
 
 func defaultSpanNameFormatter(e *handler.InteractionEvent) string {
-	var (
-		spanPrefix string
-		rawPath    string
-	)
+	var spanPrefix string
 	switch i := e.Interaction.(type) {
 	case discord.ApplicationCommandInteraction:
-		switch d := i.Data.(type) {
+		switch i.Data.(type) {
 		case discord.SlashCommandInteractionData:
 			spanPrefix = "SlashCommand"
-			rawPath = d.CommandPath()
 		case discord.UserCommandInteractionData:
 			spanPrefix = "UserCommand"
-			rawPath = "/" + d.CommandName()
 		case discord.MessageCommandInteractionData:
 			spanPrefix = "MessageCommand"
-			rawPath = "/" + d.CommandName()
 		case discord.EntryPointCommandInteractionData:
 			spanPrefix = "EntryPointCommand"
-			rawPath = "/" + d.CommandName()
+		default:
+			spanPrefix = "ApplicationCommand"
 		}
+		if e.Pattern != "" {
+			return spanPrefix + ": " + e.Pattern
+		}
+		if d, ok := i.Data.(discord.SlashCommandInteractionData); ok {
+			return spanPrefix + ": " + d.CommandPath()
+		}
+		return spanPrefix + ": /" + i.Data.CommandName()
 	case discord.AutocompleteInteraction:
-		spanPrefix = "Autocomplete"
-		rawPath = i.Data.CommandPath()
+		if e.Pattern != "" {
+			return "Autocomplete: " + e.Pattern
+		}
+		return "Autocomplete: " + i.Data.CommandPath()
 	case discord.ComponentInteraction:
-		rawPath = i.Data.CustomID()
 		switch i.Data.(type) {
 		case discord.ButtonInteractionData:
-			spanPrefix = "Button"
+			if e.Pattern != "" {
+				return "Button: " + e.Pattern
+			}
+			return "Button: unmatched"
 		case discord.SelectMenuInteractionData:
-			spanPrefix = "SelectMenu"
+			if e.Pattern != "" {
+				return "SelectMenu: " + e.Pattern
+			}
+			return "SelectMenu: unmatched"
 		case discord.MenuActionItemInteractionData:
-			spanPrefix = "MenuActionItem"
+			if e.Pattern != "" {
+				return "MenuActionItem: " + e.Pattern
+			}
+			return "MenuActionItem: unmatched"
 		default:
-			spanPrefix = "Component"
+			if e.Pattern != "" {
+				return "Component: " + e.Pattern
+			}
+			return "Component: unmatched"
 		}
 	case discord.ModalSubmitInteraction:
-		spanPrefix = "ModalSubmit"
-		rawPath = i.Data.CustomID
+		if e.Pattern != "" {
+			return "ModalSubmit: " + e.Pattern
+		}
+		return "ModalSubmit: unmatched"
 	default:
 		return "Unknown"
 	}
-	return fmt.Sprintf("%s: %s", spanPrefix, normalizePath(rawPath, e.Vars))
-}
-
-func normalizePath(path string, vars map[string]string) string {
-	if path == "" || len(vars) == 0 {
-		return path
-	}
-	hasLeadingSlash := strings.HasPrefix(path, "/")
-	trimmed := strings.TrimPrefix(path, "/")
-	if trimmed == "" {
-		return path
-	}
-	parts := strings.Split(trimmed, "/")
-
-	keys := make([]string, 0, len(vars))
-	for k := range vars {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-
-	used := make([]bool, len(keys))
-	// Walk segments from right to left so dynamic trailing segments are replaced
-	// before static leading prefixes that might share the same string value.
-	for i := len(parts) - 1; i >= 0; i-- {
-		for idx, k := range keys {
-			if !used[idx] && vars[k] == parts[i] {
-				parts[i] = "{" + k + "}"
-				used[idx] = true
-				break
-			}
-		}
-	}
-
-	res := strings.Join(parts, "/")
-	if hasLeadingSlash {
-		return "/" + res
-	}
-	return res
 }

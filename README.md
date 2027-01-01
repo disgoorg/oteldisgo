@@ -91,7 +91,7 @@ OtelDisGo records the following metrics:
    - `discord.interaction.active` (`Int64UpDownCounter`, unit `{interaction}`) - Number of currently active Discord interactions being handled
 2. Metric Attributes:
    - `interaction.type` - The type of the interaction (on all metrics)
-   - `interaction.name` - The formatted span name, using `WithSpanNameFormatter` if configured (on `duration` and `count`)
+   - `interaction.name` - The formatted span name, using `WithSpanNameFormatter` if configured (on `duration` and `count`; unmatched component/modal interactions use `<Type>: unmatched`)
    - `interaction.status` - `"ok"` or `"error"` (on `duration` and `count`)
    - `error.type` - The error type name when an error or panic occurs (on `duration` and `count`)
 
