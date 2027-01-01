@@ -4,6 +4,8 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"net/http"
+	"net/url"
 	"path"
 	"testing"
 
@@ -17,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
@@ -559,4 +562,224 @@ func TestNormalizePathEdgeCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+type roundTripperFunc func(r *http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type closeIdleRoundTripper struct {
+	http.RoundTripper
+	closed bool
+}
+
+func (c *closeIdleRoundTripper) CloseIdleConnections() {
+	c.closed = true
+}
+
+func TestNewTransportRedactsTokens(t *testing.T) {
+	if tr := NewTransport(nil); tr == nil {
+		t.Fatalf("expected non-nil Transport when base is nil")
+	}
+
+	baseIdle := &closeIdleRoundTripper{RoundTripper: http.DefaultTransport}
+	trIdle := NewTransport(baseIdle)
+	trIdle.CloseIdleConnections()
+	if !baseIdle.closed {
+		t.Errorf("expected CloseIdleConnections to be forwarded to base RoundTripper")
+	}
+
+	// Base without CloseIdleConnections should be a safe no-op.
+	trNoIdle := NewTransport(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	}))
+	trNoIdle.CloseIdleConnections()
+
+	tests := []struct {
+		name        string
+		rawURL      string
+		user        *url.Userinfo
+		rtErr       error
+		wantURLFull string
+	}{
+		{
+			name:        "interaction callback token redacted",
+			rawURL:      "https://discord.com/api/v10/interactions/123456789/secret-interaction-token/callback",
+			wantURLFull: "https://discord.com/api/v10/interactions/123456789/REDACTED/callback",
+		},
+		{
+			name:        "interaction original response token redacted",
+			rawURL:      "https://discord.com/api/v10/webhooks/200000002/secret-interaction-token/messages/@original",
+			wantURLFull: "https://discord.com/api/v10/webhooks/200000002/REDACTED/messages/@original",
+		},
+		{
+			name:        "webhook execute token with query redacted",
+			rawURL:      "https://discord.com/api/v10/webhooks/200000002/secret-webhook-token?wait=true",
+			wantURLFull: "https://discord.com/api/v10/webhooks/200000002/REDACTED?wait=true",
+		},
+		{
+			name:        "custom proxy host redacted",
+			rawURL:      "https://proxy.example.internal/discord/api/v10/webhooks/200000002/secret-webhook-token",
+			wantURLFull: "https://proxy.example.internal/discord/api/v10/webhooks/200000002/REDACTED",
+		},
+		{
+			name:        "percent-encoded slash in token redacted",
+			rawURL:      "https://discord.com/api/v10/webhooks/123/sec%2Fret/messages/@original",
+			wantURLFull: "https://discord.com/api/v10/webhooks/123/REDACTED/messages/@original",
+		},
+		{
+			name:        "double slash before id redacted",
+			rawURL:      "https://discord.com/api/v10/webhooks//123/secret",
+			wantURLFull: "https://discord.com/api/v10/webhooks//123/REDACTED",
+		},
+		{
+			name:        "userinfo stripped on redacted URL",
+			rawURL:      "https://discord.com/api/v10/webhooks/123/secret",
+			user:        url.UserPassword("user", "pass"),
+			wantURLFull: "https://discord.com/api/v10/webhooks/123/REDACTED",
+		},
+		{
+			name:        "upstream RoundTrip error still redacts",
+			rawURL:      "https://discord.com/api/v10/webhooks/123/secret",
+			rtErr:       errors.New("dial failed"),
+			wantURLFull: "https://discord.com/api/v10/webhooks/123/REDACTED",
+		},
+		{
+			name:        "webhook without token untouched",
+			rawURL:      "https://discord.com/api/v10/webhooks/200000002",
+			wantURLFull: "https://discord.com/api/v10/webhooks/200000002",
+		},
+		{
+			name:        "trailing slash without token untouched",
+			rawURL:      "https://discord.com/api/v10/webhooks/123/",
+			wantURLFull: "https://discord.com/api/v10/webhooks/123/",
+		},
+		{
+			name:        "non-numeric id untouched",
+			rawURL:      "https://example.com/webhooks/foo/bar",
+			wantURLFull: "https://example.com/webhooks/foo/bar",
+		},
+		{
+			name:        "regular channel messages endpoint untouched",
+			rawURL:      "https://discord.com/api/v10/channels/400000004/messages",
+			wantURLFull: "https://discord.com/api/v10/channels/400000004/messages",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter, tp := setupTestTracer(t)
+			tracer := tp.Tracer("test")
+
+			var receivedURL string
+			rt := NewTransport(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				receivedURL = r.URL.String()
+				if tc.rtErr != nil {
+					return nil, tc.rtErr
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			}))
+
+			ctx, span := tracer.Start(context.Background(), "HTTP POST",
+				oteltrace.WithAttributes(semconv.URLFull(tc.rawURL)),
+			)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, tc.rawURL, nil)
+			if err != nil {
+				t.Fatalf("failed to create request: %v", err)
+			}
+			if tc.user != nil {
+				req.URL.User = tc.user
+			}
+			wantReceivedURL := req.URL.String()
+
+			resp, err := rt.RoundTrip(req)
+			if !errors.Is(err, tc.rtErr) {
+				t.Fatalf("RoundTrip error = %v, want %v", err, tc.rtErr)
+			}
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			span.End()
+
+			if receivedURL != wantReceivedURL {
+				t.Errorf("underlying RoundTripper received URL %q, want unredacted %q", receivedURL, wantReceivedURL)
+			}
+
+			spans := exporter.GetSpans()
+			if len(spans) != 1 {
+				t.Fatalf("expected 1 span, got %d", len(spans))
+			}
+			gotURLFull := attrMap(spans[0].Attributes)[string(semconv.URLFullKey)].AsString()
+			if gotURLFull != tc.wantURLFull {
+				t.Errorf("span url.full = %q, want %q", gotURLFull, tc.wantURLFull)
+			}
+		})
+	}
+
+	// Some additional cases:
+
+	okRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	rawURL := "https://discord.com/api/v10/webhooks/123/secret"
+
+	t.Run("no active span", func(t *testing.T) {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, rawURL, nil)
+		if err != nil {
+			t.Fatalf("failed to create request: %v", err)
+		}
+		resp, err := NewTransport(okRT).RoundTrip(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		_ = resp.Body.Close()
+	})
+
+	t.Run("non-recording span", func(t *testing.T) {
+		exporter := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(
+			sdktrace.WithSyncer(exporter),
+			sdktrace.WithSampler(sdktrace.NeverSample()),
+		)
+		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+		ctx, span := tp.Tracer("test").Start(context.Background(), "HTTP POST")
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, nil)
+		if err != nil {
+			t.Fatalf("failed to create request: %v", err)
+		}
+		resp, err := NewTransport(okRT).RoundTrip(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		_ = resp.Body.Close()
+		span.End()
+
+		if got := len(exporter.GetSpans()); got != 0 {
+			t.Fatalf("expected 0 spans for NeverSample, got %d", got)
+		}
+	})
+
+	t.Run("nil URL", func(t *testing.T) {
+		exporter, tp := setupTestTracer(t)
+		ctx, span := tp.Tracer("test").Start(context.Background(), "HTTP POST")
+		req := (&http.Request{Method: http.MethodPost}).WithContext(ctx)
+
+		resp, err := NewTransport(okRT).RoundTrip(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		_ = resp.Body.Close()
+		span.End()
+
+		spans := exporter.GetSpans()
+		if len(spans) != 1 {
+			t.Fatalf("expected 1 span, got %d", len(spans))
+		}
+		if _, ok := attrMap(spans[0].Attributes)[string(semconv.URLFullKey)]; ok {
+			t.Errorf("did not expect url.full attribute when r.URL is nil")
+		}
+	})
 }

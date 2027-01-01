@@ -59,7 +59,7 @@ func main() {
 		bot.WithDefaultGateway(),
 		bot.WithRestClientConfigOpts(
 			rest.WithHTTPClient(&http.Client{
-				Transport: otelhttp.NewTransport(nil),
+				Transport: otelhttp.NewTransport(oteldisgo.NewTransport(nil)),
 				Timeout:   5 * time.Second,
 			}),
 		),
