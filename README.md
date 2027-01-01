@@ -46,54 +46,52 @@ func main() {
 
 ### OTEL Tracing
 
-OtelDisGo provides the following spans attributes:
+OtelDisGo provides the following span attributes:
 
 1. For All:
-   - `interaction.type` - The type of the interaction
-   - `interaction.id` - The id of the interaction
-   - `interaction.application.id` - The id of the application
-   - `interaction.user.id` - The id of the user
-   - `interaction.channel.id` - The id of the channel
-   - `interaction.guild.id` - The id of the guild (if applicable)
-   - `interaction.createdat` - The time the interaction was created
+   - `discord.interaction.type` - The type of the interaction (`ping`, `application_command`, `component`, `autocomplete`, `modal_submit`, `unknown`)
+   - `discord.interaction.id` - The id of the interaction
+   - `discord.interaction.application.id` - The id of the application
+   - `discord.interaction.user.id` - The id of the user (if applicable, only when `WithUserIDs(true)` is set)
+   - `discord.interaction.channel.id` - The id of the channel
+   - `discord.interaction.guild.id` - The id of the guild (if applicable)
+   - `discord.interaction.created_at` - The time the interaction was created (RFC 3339 UTC)
 2. Application Command Interaction
-    - `interaction.command.id` - The id of the command
-    - `interaction.command.name` - The name of the command
-    - `interaction.command.guild.id` - The guild id of the command (if applicable)
+    - `discord.interaction.command.id` - The id of the command
+    - `discord.interaction.command.name` - The name of the command
+    - `discord.interaction.command.guild.id` - The guild id of the command (if applicable)
    1. Slash Command Interaction
-      - `interaction.command.subcommand` - The subcommand of the command
-      - `interaction.command.subcommandgroup` - The subcommand group of the command
-      - `interaction.command.path` - The full path of the command
+      - `discord.interaction.command.subcommand` - The subcommand of the command
+      - `discord.interaction.command.subcommand_group` - The subcommand group of the command
+      - `discord.interaction.command.path` - The full path of the command
    2. User Command Interaction
-      - `interaction.command.user.id` - The id of the user who the command was used on
+      - `discord.interaction.command.user.id` - The id of the target user (only when `WithUserIDs(true)` is set)
    3. Message Command Interaction
-      - `interaction.command.message.id` - The id of the message the command was used on
+      - `discord.interaction.command.message.id` - The id of the target message
 3. AutoComplete Interaction
-    - `interaction.command.id` - The id of the command
-    - `interaction.command.name` - The name of the command
-    - `interaction.command.subcommand` - The subcommand of the command
-    - `interaction.command.subcommandgroup` - The subcommand group of the command
-    - `interaction.command.path` - The full path of the command
-    - `interaction.command.guild.id` - The guild id of the command (if applicable)
+    - `discord.interaction.command.id` - The id of the command
+    - `discord.interaction.command.name` - The name of the command
+    - `discord.interaction.command.subcommand` - The subcommand of the command
+    - `discord.interaction.command.subcommand_group` - The subcommand group of the command
+    - `discord.interaction.command.path` - The full path of the command
+    - `discord.interaction.command.guild.id` - The guild id of the command (if applicable)
 4. Component Interaction
-    - `interaction.component.type` - The type of the component
-    - `interaction.component.customid` - The custom id of the component
+    - `discord.interaction.component.type` - The type of the component (snake_case, e.g. `button`, `string_select_menu`, `menu_action_item`)
+    - `discord.interaction.component.custom_id` - The custom id of the component
 5. Modal Interaction
-    - `interaction.modal.customid` - The custom id of the modal
+    - `discord.interaction.modal.custom_id` - The custom id of the modal
 
 ### OTEL Metrics
 
 OtelDisGo records the following metrics:
 
 1. Instruments:
-   - `discord.interaction.duration` (`Float64Histogram`, unit `s`) - Duration of Discord interaction handling
-   - `discord.interaction.count` (`Int64Counter`, unit `{interaction}`) - Total number of Discord interactions handled
+   - `discord.interaction.duration` (`Float64Histogram`, unit `s`) - Duration of Discord interaction handling (its count tracks total interactions)
    - `discord.interaction.active` (`Int64UpDownCounter`, unit `{interaction}`) - Number of currently active Discord interactions being handled
 2. Metric Attributes:
-   - `interaction.type` - The type of the interaction (on all metrics)
-   - `interaction.name` - The formatted span name, using `WithSpanNameFormatter` if configured (on `duration` and `count`)
-   - `interaction.status` - `"ok"` or `"error"` (on `duration` and `count`)
-   - `error.type` - The error type name when an error or panic occurs (on `duration` and `count`)
+   - `discord.interaction.type` - The type of the interaction (on all metrics)
+   - `discord.interaction.name` - The formatted span name, using `WithSpanNameFormatter` if configured (on `duration`)
+   - `error.type` - The error type name when an error or panic occurs (on `duration`)
 
 > **Cardinality:** OpenTelemetry Go `sdk/metric` v1.44.0+ enforces a default limit of 2000 unique series per instrument and aggregates extra series under `otel.metric.overflow=true`. Keep custom `WithSpanNameFormatter` output low cardinality, or tune the limit with `sdkmetric.WithCardinalityLimit` / `View`s if needed.
 

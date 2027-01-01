@@ -66,7 +66,7 @@ func Middleware(opts ...ConfigOpt) handler.Middleware {
 	meter := cfg.MeterProvider.Meter(Module, meterOpts...)
 
 	durationHistogram, err := meter.Float64Histogram(
-		"discord.interaction.duration",
+		MetricDiscordInteractionDuration,
 		otelmetric.WithDescription("Duration of Discord interaction handling."),
 		otelmetric.WithUnit("s"),
 		otelmetric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10),
@@ -75,17 +75,8 @@ func Middleware(opts ...ConfigOpt) handler.Middleware {
 		otel.Handle(err)
 	}
 
-	interactionCounter, err := meter.Int64Counter(
-		"discord.interaction.count",
-		otelmetric.WithDescription("Total number of Discord interactions handled."),
-		otelmetric.WithUnit("{interaction}"),
-	)
-	if err != nil {
-		otel.Handle(err)
-	}
-
 	activeInteractions, err := meter.Int64UpDownCounter(
-		"discord.interaction.active",
+		MetricDiscordInteractionActive,
 		otelmetric.WithDescription("Number of currently active Discord interactions being handled."),
 		otelmetric.WithUnit("{interaction}"),
 	)
@@ -108,8 +99,8 @@ func Middleware(opts ...ConfigOpt) handler.Middleware {
 			filter:             cfg.Filter,
 			spanNameFormatter:  cfg.SpanNameFormatter,
 			spanStartOptions:   startOpts,
+			includeUserIDs:     cfg.IncludeUserIDs,
 			durationHistogram:  durationHistogram,
-			interactionCounter: interactionCounter,
 			activeInteractions: activeInteractions,
 		}
 		return h.Handle
@@ -123,22 +114,25 @@ type otelHandler struct {
 	filter             FilterFunc
 	spanNameFormatter  SpanNameFormatter
 	spanStartOptions   []oteltrace.SpanStartOption
+	includeUserIDs     bool
 	durationHistogram  otelmetric.Float64Histogram
-	interactionCounter otelmetric.Int64Counter
 	activeInteractions otelmetric.Int64UpDownCounter
 }
 
 func activeAttrSet(t discord.InteractionType) otelmetric.MeasurementOption {
-	return otelmetric.WithAttributeSet(attribute.NewSet(attribute.Int("interaction.type", int(t))))
+	return otelmetric.WithAttributeSet(attribute.NewSet(interactionTypeAttr(t)))
 }
 
-var activeInteractionAttrs = map[discord.InteractionType]otelmetric.MeasurementOption{
-	discord.InteractionTypePing:               activeAttrSet(discord.InteractionTypePing),
-	discord.InteractionTypeApplicationCommand: activeAttrSet(discord.InteractionTypeApplicationCommand),
-	discord.InteractionTypeComponent:          activeAttrSet(discord.InteractionTypeComponent),
-	discord.InteractionTypeAutocomplete:       activeAttrSet(discord.InteractionTypeAutocomplete),
-	discord.InteractionTypeModalSubmit:        activeAttrSet(discord.InteractionTypeModalSubmit),
-}
+var (
+	activeInteractionUnknown = otelmetric.WithAttributeSet(attribute.NewSet(DiscordInteractionTypeUnknown))
+	activeInteractionAttrs   = map[discord.InteractionType]otelmetric.MeasurementOption{
+		discord.InteractionTypePing:               activeAttrSet(discord.InteractionTypePing),
+		discord.InteractionTypeApplicationCommand: activeAttrSet(discord.InteractionTypeApplicationCommand),
+		discord.InteractionTypeComponent:          activeAttrSet(discord.InteractionTypeComponent),
+		discord.InteractionTypeAutocomplete:       activeAttrSet(discord.InteractionTypeAutocomplete),
+		discord.InteractionTypeModalSubmit:        activeAttrSet(discord.InteractionTypeModalSubmit),
+	}
+)
 
 func (h *otelHandler) Handle(e *handler.InteractionEvent) (err error) {
 	if h.filter != nil && !h.filter(e) {
@@ -152,12 +146,12 @@ func (h *otelHandler) Handle(e *handler.InteractionEvent) (err error) {
 	e.Ctx = ctx
 
 	if span.IsRecording() {
-		span.SetAttributes(interactionAttributes(e)...)
+		span.SetAttributes(interactionAttributes(e, h.includeUserIDs)...)
 	}
 
 	activeAttrs, ok := activeInteractionAttrs[interactionType]
 	if !ok {
-		activeAttrs = activeAttrSet(interactionType)
+		activeAttrs = activeInteractionUnknown
 	}
 	h.activeInteractions.Add(ctx, 1, activeAttrs)
 
@@ -186,14 +180,12 @@ func (h *otelHandler) Handle(e *handler.InteractionEvent) (err error) {
 			recordedErr = err
 		}
 
-		status := "ok"
-		var metricAttrBuf [4]attribute.KeyValue
-		metricAttrBuf[0] = attribute.Int("interaction.type", int(interactionType))
-		metricAttrBuf[1] = attribute.String("interaction.name", spanName)
+		var metricAttrBuf [3]attribute.KeyValue
+		metricAttrBuf[0] = interactionTypeAttr(interactionType)
+		metricAttrBuf[1] = DiscordInteractionName(spanName)
 		n := 2
 
 		if recordedErr != nil {
-			status = "error"
 			span.RecordError(recordedErr)
 			span.SetStatus(codes.Error, recordedErr.Error())
 			errorTypeAttr := semconv.ErrorType(recordedErr)
@@ -202,12 +194,9 @@ func (h *otelHandler) Handle(e *handler.InteractionEvent) (err error) {
 			n++
 		}
 
-		metricAttrBuf[n] = attribute.String("interaction.status", status)
-		n++
 		metricAttrs := otelmetric.WithAttributeSet(attribute.NewSet(metricAttrBuf[:n]...))
 
 		h.durationHistogram.Record(ctx, duration, metricAttrs)
-		h.interactionCounter.Add(ctx, 1, metricAttrs)
 		h.activeInteractions.Add(ctx, -1, activeAttrs)
 		span.End()
 
@@ -220,7 +209,7 @@ func (h *otelHandler) Handle(e *handler.InteractionEvent) (err error) {
 	return err
 }
 
-func interactionAttributes(e *handler.InteractionEvent) []attribute.KeyValue {
+func interactionAttributes(e *handler.InteractionEvent, includeUserIDs bool) []attribute.KeyValue {
 	attr := make([]attribute.KeyValue, 0, 13)
 
 	switch i := e.Interaction.(type) {
@@ -228,62 +217,66 @@ func interactionAttributes(e *handler.InteractionEvent) []attribute.KeyValue {
 		switch d := i.Data.(type) {
 		case discord.SlashCommandInteractionData:
 			if d.SubCommandName != nil {
-				attr = append(attr, attribute.String("interaction.command.subcommand", *d.SubCommandName))
+				attr = append(attr, DiscordInteractionCommandSubcommand(*d.SubCommandName))
 			}
 			if d.SubCommandGroupName != nil {
-				attr = append(attr, attribute.String("interaction.command.subcommandgroup", *d.SubCommandGroupName))
+				attr = append(attr, DiscordInteractionCommandSubcommandGroup(*d.SubCommandGroupName))
 			}
-			attr = append(attr, attribute.String("interaction.command.path", d.CommandPath()))
+			attr = append(attr, DiscordInteractionCommandPath(d.CommandPath()))
 		case discord.UserCommandInteractionData:
-			attr = append(attr, attribute.String("interaction.command.user.id", d.TargetID().String()))
+			if includeUserIDs {
+				attr = append(attr, DiscordInteractionCommandUserID(d.TargetID().String()))
+			}
 		case discord.MessageCommandInteractionData:
-			attr = append(attr, attribute.String("interaction.command.message.id", d.TargetID().String()))
+			attr = append(attr, DiscordInteractionCommandMessageID(d.TargetID().String()))
 		}
 		attr = append(attr,
-			attribute.String("interaction.command.name", i.Data.CommandName()),
-			attribute.String("interaction.command.id", i.Data.CommandID().String()),
+			DiscordInteractionCommandName(i.Data.CommandName()),
+			DiscordInteractionCommandID(i.Data.CommandID().String()),
 		)
 		if i.Data.GuildID() != nil {
-			attr = append(attr, attribute.String("interaction.command.guild.id", i.Data.GuildID().String()))
+			attr = append(attr, DiscordInteractionCommandGuildID(i.Data.GuildID().String()))
 		}
 	case discord.AutocompleteInteraction:
 		if i.Data.SubCommandName != nil {
-			attr = append(attr, attribute.String("interaction.command.subcommand", *i.Data.SubCommandName))
+			attr = append(attr, DiscordInteractionCommandSubcommand(*i.Data.SubCommandName))
 		}
 		if i.Data.SubCommandGroupName != nil {
-			attr = append(attr, attribute.String("interaction.command.subcommandgroup", *i.Data.SubCommandGroupName))
+			attr = append(attr, DiscordInteractionCommandSubcommandGroup(*i.Data.SubCommandGroupName))
 		}
 		attr = append(attr,
-			attribute.String("interaction.command.path", i.Data.CommandPath()),
-			attribute.String("interaction.command.name", i.Data.CommandName),
-			attribute.String("interaction.command.id", i.Data.CommandID.String()),
+			DiscordInteractionCommandPath(i.Data.CommandPath()),
+			DiscordInteractionCommandName(i.Data.CommandName),
+			DiscordInteractionCommandID(i.Data.CommandID.String()),
 		)
 		if i.Data.GuildID != nil {
-			attr = append(attr, attribute.String("interaction.command.guild.id", i.Data.GuildID.String()))
+			attr = append(attr, DiscordInteractionCommandGuildID(i.Data.GuildID.String()))
 		}
 	case discord.ComponentInteraction:
 		attr = append(attr,
-			attribute.Int("interaction.component.type", int(i.Data.Type())),
-			attribute.String("interaction.component.customid", i.Data.CustomID()),
+			componentTypeAttr(i.Data.Type()),
+			DiscordInteractionComponentCustomID(i.Data.CustomID()),
 		)
 	case discord.ModalSubmitInteraction:
 		attr = append(attr,
-			attribute.String("interaction.modal.customid", i.Data.CustomID),
+			DiscordInteractionModalCustomID(i.Data.CustomID),
 		)
 	}
 
 	attr = append(attr,
-		attribute.Int("interaction.type", int(e.Type())),
-		attribute.String("interaction.id", e.ID().String()),
-		attribute.String("interaction.application.id", e.ApplicationID().String()),
-		attribute.String("interaction.user.id", e.User().ID.String()),
-		attribute.String("interaction.createdat", e.CreatedAt().String()),
+		interactionTypeAttr(e.Type()),
+		DiscordInteractionID(e.ID().String()),
+		DiscordInteractionApplicationID(e.ApplicationID().String()),
+		DiscordInteractionCreatedAt(e.CreatedAt().UTC().Format(time.RFC3339Nano)),
 	)
+	if includeUserIDs && e.User().ID != 0 {
+		attr = append(attr, DiscordInteractionUserID(e.User().ID.String()))
+	}
 	if e.Channel().MessageChannel != nil {
-		attr = append(attr, attribute.String("interaction.channel.id", e.Channel().ID().String()))
+		attr = append(attr, DiscordInteractionChannelID(e.Channel().ID().String()))
 	}
 	if e.GuildID() != nil {
-		attr = append(attr, attribute.String("interaction.guild.id", e.GuildID().String()))
+		attr = append(attr, DiscordInteractionGuildID(e.GuildID().String()))
 	}
 	return attr
 }

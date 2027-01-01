@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
@@ -81,6 +82,7 @@ func TestInteractionSpans(t *testing.T) {
 		name         string
 		file         string
 		path         string
+		opts         []ConfigOpt
 		register     func(r *handler.Mux)
 		wantSpanName string
 		wantStrings  map[string]string
@@ -101,19 +103,19 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "SlashCommand: /settings/notifications/enable",
 			wantStrings: map[string]string{
-				"interaction.id":                      "100000000000000001",
-				"interaction.application.id":          "200000000000000002",
-				"interaction.user.id":                 "500000000000000005",
-				"interaction.channel.id":              "400000000000000004",
-				"interaction.guild.id":                "300000000000000003",
-				"interaction.command.id":              "600000000000000006",
-				"interaction.command.name":            "settings",
-				"interaction.command.guild.id":        "300000000000000003",
-				"interaction.command.subcommand":      "enable",
-				"interaction.command.subcommandgroup": "notifications",
-				"interaction.command.path":            "/settings/notifications/enable",
+				"discord.interaction.id":                       "100000000000000001",
+				"discord.interaction.application.id":           "200000000000000002",
+				"discord.interaction.channel.id":               "400000000000000004",
+				"discord.interaction.guild.id":                 "300000000000000003",
+				"discord.interaction.command.id":               "600000000000000006",
+				"discord.interaction.command.name":             "settings",
+				"discord.interaction.command.guild.id":         "300000000000000003",
+				"discord.interaction.command.subcommand":       "enable",
+				"discord.interaction.command.subcommand_group": "notifications",
+				"discord.interaction.command.path":             "/settings/notifications/enable",
 			},
-			wantType: discord.InteractionTypeApplicationCommand,
+			wantAbsent: []string{"discord.interaction.user.id"},
+			wantType:   discord.InteractionTypeApplicationCommand,
 		},
 		{
 			name: "UserCommand",
@@ -125,10 +127,8 @@ func TestInteractionSpans(t *testing.T) {
 				})
 			},
 			wantSpanName: "UserCommand: /User Info",
-			wantStrings: map[string]string{
-				"interaction.command.user.id": "700000000000000007",
-			},
-			wantType: discord.InteractionTypeApplicationCommand,
+			wantAbsent:   []string{"discord.interaction.user.id", "discord.interaction.command.user.id"},
+			wantType:     discord.InteractionTypeApplicationCommand,
 		},
 		{
 			name: "MessageCommand",
@@ -141,7 +141,7 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "MessageCommand: /Bookmark",
 			wantStrings: map[string]string{
-				"interaction.command.message.id": "800000000000000008",
+				"discord.interaction.command.message.id": "800000000000000008",
 			},
 			wantType: discord.InteractionTypeApplicationCommand,
 		},
@@ -156,9 +156,9 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "EntryPointCommand: /launch",
 			wantStrings: map[string]string{
-				"interaction.command.name": "launch",
+				"discord.interaction.command.name": "launch",
 			},
-			wantAbsent: []string{"interaction.channel.id", "interaction.guild.id"},
+			wantAbsent: []string{"discord.interaction.channel.id", "discord.interaction.guild.id"},
 			wantType:   discord.InteractionTypeApplicationCommand,
 		},
 		{
@@ -172,9 +172,9 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "Autocomplete: /search/catalog/items",
 			wantStrings: map[string]string{
-				"interaction.command.path":            "/search/catalog/items",
-				"interaction.command.subcommand":      "items",
-				"interaction.command.subcommandgroup": "catalog",
+				"discord.interaction.command.path":             "/search/catalog/items",
+				"discord.interaction.command.subcommand":       "items",
+				"discord.interaction.command.subcommand_group": "catalog",
 			},
 			wantType: discord.InteractionTypeAutocomplete,
 		},
@@ -189,7 +189,8 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "Button: /rps/play/{choice}/{game_id}",
 			wantStrings: map[string]string{
-				"interaction.component.customid": "/rps/play/rock/rps-747403406154399765-1729771800000",
+				"discord.interaction.component.type":      "button",
+				"discord.interaction.component.custom_id": "/rps/play/rock/rps-747403406154399765-1729771800000",
 			},
 			wantType: discord.InteractionTypeComponent,
 		},
@@ -204,7 +205,8 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "Button: /game/{mode}/{id}",
 			wantStrings: map[string]string{
-				"interaction.component.customid": "/game/game/999",
+				"discord.interaction.component.type":      "button",
+				"discord.interaction.component.custom_id": "/game/game/999",
 			},
 			wantType: discord.InteractionTypeComponent,
 		},
@@ -219,7 +221,8 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "SelectMenu: /poll/vote/{poll_id}",
 			wantStrings: map[string]string{
-				"interaction.component.customid": "/poll/vote/poll-42",
+				"discord.interaction.component.type":      "string_select_menu",
+				"discord.interaction.component.custom_id": "/poll/vote/poll-42",
 			},
 			wantType: discord.InteractionTypeComponent,
 		},
@@ -234,7 +237,8 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "MenuActionItem: /foo",
 			wantStrings: map[string]string{
-				"interaction.component.customid": "/foo",
+				"discord.interaction.component.type":      "menu_action_item",
+				"discord.interaction.component.custom_id": "/foo",
 			},
 			wantType: discord.InteractionTypeComponent,
 		},
@@ -249,9 +253,36 @@ func TestInteractionSpans(t *testing.T) {
 			},
 			wantSpanName: "ModalSubmit: /feedback/submit/{ticket_id}",
 			wantStrings: map[string]string{
-				"interaction.modal.customid": "/feedback/submit/ticket-888",
+				"discord.interaction.modal.custom_id": "/feedback/submit/ticket-888",
 			},
 			wantType: discord.InteractionTypeModalSubmit,
+		},
+		{
+			name: "UserCommandWithUserIDs",
+			file: "user_command.json",
+			path: "/User Info",
+			opts: []ConfigOpt{WithUserIDs(true)},
+			register: func(r *handler.Mux) {
+				r.UserCommand("/User Info", func(data discord.UserCommandInteractionData, e *handler.CommandEvent) error {
+					return nil
+				})
+			},
+			wantSpanName: "UserCommand: /User Info",
+			wantStrings: map[string]string{
+				"discord.interaction.user.id":         "500000000000000005",
+				"discord.interaction.command.user.id": "700000000000000007",
+			},
+			wantType: discord.InteractionTypeApplicationCommand,
+		},
+		{
+			name:         "PingWithUserIDsOmitsZeroUserID",
+			file:         "ping.json",
+			path:         "",
+			opts:         []ConfigOpt{WithUserIDs(true)},
+			register:     func(r *handler.Mux) {},
+			wantSpanName: "Unknown",
+			wantAbsent:   []string{"discord.interaction.user.id"},
+			wantType:     discord.InteractionTypePing,
 		},
 	}
 
@@ -259,7 +290,8 @@ func TestInteractionSpans(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			exporter, tp := setupTestTracer(t)
 			r := handler.New()
-			r.Use(Middleware(WithTracerProvider(tp)))
+			mwOpts := append([]ConfigOpt{WithTracerProvider(tp)}, tc.opts...)
+			r.Use(Middleware(mwOpts...))
 			tc.register(r)
 
 			ie := loadInteractionEvent(t, tc.file)
@@ -302,8 +334,13 @@ func TestInteractionSpans(t *testing.T) {
 					t.Errorf("did not expect attribute %q", k)
 				}
 			}
-			if got := attrs["interaction.type"].AsInt64(); got != int64(tc.wantType) {
-				t.Errorf("interaction.type = %d, want %d", got, tc.wantType)
+			wantTypeStr := interactionTypeAttr(tc.wantType).Value.AsString()
+			if got := attrs[string(DiscordInteractionTypeKey)].AsString(); got != wantTypeStr {
+				t.Errorf("%s = %q, want %q", DiscordInteractionTypeKey, got, wantTypeStr)
+			}
+			wantCreatedAt := ie.CreatedAt().UTC().Format(time.RFC3339Nano)
+			if got := attrs[string(DiscordInteractionCreatedAtKey)].AsString(); got != wantCreatedAt {
+				t.Errorf("%s = %q, want %q", DiscordInteractionCreatedAtKey, got, wantCreatedAt)
 			}
 		})
 	}
@@ -470,76 +507,77 @@ func TestMetricsRecordingAndCardinality(t *testing.T) {
 		metricsByName[m.Name] = m
 	}
 
-	durationMetric, ok := metricsByName["discord.interaction.duration"]
+	durationMetric, ok := metricsByName[MetricDiscordInteractionDuration]
 	if !ok {
-		t.Fatalf("missing discord.interaction.duration metric")
+		t.Fatalf("missing %s metric", MetricDiscordInteractionDuration)
+	}
+	if _, exists := metricsByName["discord.interaction.count"]; exists {
+		t.Fatalf("did not expect redundant discord.interaction.count metric")
 	}
 	hist := durationMetric.Data.(metricdata.Histogram[float64])
 	if len(hist.DataPoints) != 2 {
 		t.Fatalf("expected 2 histogram data points, got %d", len(hist.DataPoints))
 	}
 	for _, dp := range hist.DataPoints {
+		if dp.Count != 1 {
+			t.Errorf("expected histogram count 1, got %d", dp.Count)
+		}
 		attrs := attrMap(dp.Attributes.ToSlice())
-		if attrs["interaction.status"].AsString() == "error" {
+		name := attrs[string(DiscordInteractionNameKey)].AsString()
+		gotType := attrs[string(DiscordInteractionTypeKey)].AsString()
+		switch name {
+		case "Button: /rps/play/{choice}/{game_id}":
+			if len(attrs) != 2 {
+				t.Errorf("expected exactly 2 bounded attributes on ok histogram, got %v", attrs)
+			}
+			if gotType != "component" {
+				t.Errorf("%s = %q, want %q", DiscordInteractionTypeKey, gotType, "component")
+			}
+			if _, ok := attrs[string(semconv.ErrorTypeKey)]; ok {
+				t.Errorf("did not expect %s on ok histogram, got %v", semconv.ErrorTypeKey, attrs)
+			}
+		case "SlashCommand: /settings/notifications/enable":
+			if len(attrs) != 3 {
+				t.Errorf("expected 3 attributes (including error.type) on error histogram, got %v", attrs)
+			}
+			if gotType != "application_command" {
+				t.Errorf("%s = %q, want %q", DiscordInteractionTypeKey, gotType, "application_command")
+			}
 			if attrs[string(semconv.ErrorTypeKey)].AsString() == "" {
 				t.Errorf("expected non-empty %s on error histogram, got %v", semconv.ErrorTypeKey, attrs)
 			}
-		} else if _, ok := attrs[string(semconv.ErrorTypeKey)]; ok {
-			t.Errorf("did not expect %s on ok histogram, got %v", semconv.ErrorTypeKey, attrs)
-		}
-	}
-
-	countMetric, ok := metricsByName["discord.interaction.count"]
-	if !ok {
-		t.Fatalf("missing discord.interaction.count metric")
-	}
-	countSum := countMetric.Data.(metricdata.Sum[int64])
-	if len(countSum.DataPoints) != 2 {
-		t.Fatalf("expected 2 counter data points, got %d", len(countSum.DataPoints))
-	}
-
-	for _, dp := range countSum.DataPoints {
-		if dp.Value != 1 {
-			t.Errorf("expected counter value 1, got %d", dp.Value)
-		}
-		attrs := attrMap(dp.Attributes.ToSlice())
-		name := attrs["interaction.name"].AsString()
-		status := attrs["interaction.status"].AsString()
-		switch name {
-		case "Button: /rps/play/{choice}/{game_id}":
-			if len(attrs) != 3 {
-				t.Errorf("expected exactly 3 bounded attributes on ok counter, got %v", attrs)
-			}
-			if status != "ok" {
-				t.Errorf("expected status ok for button, got %q", status)
-			}
-		case "SlashCommand: /settings/notifications/enable":
-			if len(attrs) != 4 {
-				t.Errorf("expected 4 attributes (including error.type) on error counter, got %v", attrs)
-			}
-			if status != "error" {
-				t.Errorf("expected status error for slash command, got %q", status)
-			}
-			if attrs[string(semconv.ErrorTypeKey)].AsString() == "" {
-				t.Errorf("expected non-empty %s on error counter, got %v", semconv.ErrorTypeKey, attrs)
-			}
 		default:
-			t.Errorf("unexpected metric interaction.name: %q", name)
+			t.Errorf("unexpected metric %s: %q", DiscordInteractionNameKey, name)
 		}
 	}
 
-	activeMetric, ok := metricsByName["discord.interaction.active"]
+	activeMetric, ok := metricsByName[MetricDiscordInteractionActive]
 	if !ok {
-		t.Fatalf("missing discord.interaction.active metric")
+		t.Fatalf("missing %s metric", MetricDiscordInteractionActive)
 	}
 	activeSum := activeMetric.Data.(metricdata.Sum[int64])
+	if len(activeSum.DataPoints) != 2 {
+		t.Fatalf("expected 2 active data points, got %d", len(activeSum.DataPoints))
+	}
+	seenActiveTypes := make(map[string]bool, 2)
 	for _, dp := range activeSum.DataPoints {
 		if dp.Value != 0 {
 			t.Errorf("expected active interactions to return to 0 after completion, got %d", dp.Value)
 		}
 		attrs := attrMap(dp.Attributes.ToSlice())
 		if len(attrs) != 1 {
-			t.Errorf("expected only interaction.type attribute on active gauge, got %v", attrs)
+			t.Errorf("expected only %s attribute on active gauge, got %v", DiscordInteractionTypeKey, attrs)
+		}
+		tVal, ok := attrs[string(DiscordInteractionTypeKey)]
+		if !ok {
+			t.Errorf("missing %s attribute on active gauge, got %v", DiscordInteractionTypeKey, attrs)
+			continue
+		}
+		seenActiveTypes[tVal.AsString()] = true
+	}
+	for _, want := range []string{"component", "application_command"} {
+		if !seenActiveTypes[want] {
+			t.Errorf("missing active gauge data point for %s=%q, got %v", DiscordInteractionTypeKey, want, seenActiveTypes)
 		}
 	}
 }
@@ -566,6 +604,12 @@ func TestConfigNilFallbackAndUnknownInteraction(t *testing.T) {
 	spans := exporter.GetSpans()
 	if len(spans) != 1 || spans[0].Name != "Unknown" {
 		t.Errorf("expected span name %q, got %+v", "Unknown", spans)
+	}
+	if got := interactionTypeAttr(discord.InteractionType(999)).Value.AsString(); got != "unknown" {
+		t.Errorf("interactionTypeAttr(999) = %q, want %q", got, "unknown")
+	}
+	if got := componentTypeAttr(discord.ComponentType(999)).Value.AsString(); got != "unknown" {
+		t.Errorf("componentTypeAttr(999) = %q, want %q", got, "unknown")
 	}
 }
 
@@ -650,18 +694,15 @@ func TestPanicTelemetry(t *testing.T) {
 	for _, m := range rm.ScopeMetrics[0].Metrics {
 		metricsByName[m.Name] = m
 	}
-	countData := metricsByName["discord.interaction.count"].Data.(metricdata.Sum[int64])
-	if len(countData.DataPoints) != 1 {
-		t.Fatalf("expected 1 count data point, got %d", len(countData.DataPoints))
+	durData := metricsByName[MetricDiscordInteractionDuration].Data.(metricdata.Histogram[float64])
+	if len(durData.DataPoints) != 1 {
+		t.Fatalf("expected 1 duration data point, got %d", len(durData.DataPoints))
 	}
-	dpAttrs := attrMap(countData.DataPoints[0].Attributes.ToSlice())
-	if dpAttrs["interaction.status"].AsString() != "error" {
-		t.Errorf("expected interaction.status=error, got %q", dpAttrs["interaction.status"].AsString())
-	}
+	dpAttrs := attrMap(durData.DataPoints[0].Attributes.ToSlice())
 	if dpAttrs[string(semconv.ErrorTypeKey)].AsString() != "panic" {
 		t.Errorf("%s = %q, want %q", semconv.ErrorTypeKey, dpAttrs[string(semconv.ErrorTypeKey)].AsString(), "panic")
 	}
-	activeData := metricsByName["discord.interaction.active"].Data.(metricdata.Sum[int64])
+	activeData := metricsByName[MetricDiscordInteractionActive].Data.(metricdata.Sum[int64])
 	if len(activeData.DataPoints) != 1 || activeData.DataPoints[0].Value != 0 {
 		t.Errorf("expected active gauge to return to 0 after panic, got %+v", activeData.DataPoints)
 	}
@@ -731,13 +772,13 @@ func TestMetricExemplarPreservedOnMutatedCtx(t *testing.T) {
 	}
 	found := false
 	for _, m := range rm.ScopeMetrics[0].Metrics {
-		if m.Name != "discord.interaction.count" {
+		if m.Name != MetricDiscordInteractionDuration {
 			continue
 		}
 		found = true
-		dp := m.Data.(metricdata.Sum[int64]).DataPoints[0]
+		dp := m.Data.(metricdata.Histogram[float64]).DataPoints[0]
 		if len(dp.Exemplars) != 1 {
-			t.Fatalf("expected 1 exemplar on count metric, got %d", len(dp.Exemplars))
+			t.Fatalf("expected 1 exemplar on duration metric, got %d", len(dp.Exemplars))
 		}
 		ex := dp.Exemplars[0]
 		if string(ex.TraceID) != string(wantTraceID[:]) || string(ex.SpanID) != string(wantSpanID[:]) {
@@ -745,6 +786,6 @@ func TestMetricExemplarPreservedOnMutatedCtx(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("missing discord.interaction.count metric")
+		t.Fatalf("missing %s metric", MetricDiscordInteractionDuration)
 	}
 }
